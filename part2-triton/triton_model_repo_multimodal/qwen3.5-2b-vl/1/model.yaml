@@ -1,0 +1,47 @@
+# TensorRT-LLM LLM API configuration — MULTIMODAL (vision-language) variant.
+#
+# Same checkpoint and same container image as the text deployment. The differences are
+# entirely in the Triton wrapper: config.pbtxt gains image_url/video_url inputs, and
+# model.py:_convert_request routes media through default_multimodal_input_loader.
+# See DOCUMENTATION.md §2.9.
+
+# ---- Model and execution backend ----
+model: /opt/tritonserver/workspace/models/qwen3.5-2b
+backend: "pytorch"
+trust_remote_code: true
+
+# ---- Parallelism (single RTX 4090) ----
+tensor_parallel_size: 1
+pipeline_parallel_size: 1
+
+# ---- Sequence and batching limits ----
+# RAISED FOR MULTIMODAL: the vision encoder projects one image into hundreds-to-thousands
+# of tokens, and those count against max_seq_len alongside the text. The text
+# deployment's 4096 leaves almost no room for a prompt after a single high-resolution
+# image. 8192 is the trade: fewer concurrent sequences fit the KV cache, but one image
+# plus a real prompt fits. Return to 4096 if you cap image resolution instead.
+max_seq_len: 8192
+max_num_tokens: 16384
+max_batch_size: 32
+
+# ---- KV cache ----
+kv_cache_config:
+  free_gpu_memory_fraction: 0.9   # the vision encoder's weights are already inside the
+                                  # checkpoint and load either way, so this does not need
+                                  # lowering relative to the text deployment.
+
+# ---- Triton-level settings ----
+triton_config:
+  max_batch_size: 0         # MUST be 0. A non-zero value makes Triton coalesce requests into a
+                            # 2-D text_input, which _convert_request rejects outright. NVIDIA's
+                            # template attributes this to internal ticket JIRA-4496.
+                            # This costs nothing: batching happens one layer down, in TRT-LLM's
+                            # in-flight batcher (max_batch_size: 32 above). Measured at 5.44x —
+                            # 8 concurrent requests in 1.402s vs 7.629s sequential (§2.4 pt 6).
+  decoupled: True           # one-request-many-responses; required for token streaming via
+                            # generate_stream. Working as of the §2.5 fix (model.py must pass
+                            # streaming= as a KEYWORD to generate_async, not positionally).
+  # model_type: qwen3_5     # OPTIONAL. Selects the registered multimodal input processor.
+                            # Left commented: model.py reads model_type from the
+                            # checkpoint's config.json, yielding 'qwen3_5'. Uncomment only
+                            # to override a checkpoint with a missing/wrong model_type.

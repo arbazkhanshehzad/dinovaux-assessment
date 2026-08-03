@@ -1,0 +1,53 @@
+# TensorRT-LLM LLM API configuration for the Triton `llmapi` model repository.
+#
+# This is the ONLY configuration surface for this deployment — the accompanying
+# config.pbtxt contains no ${...} template variables, so fill_template.py is not
+# used on this path. See DOCUMENTATION.md §2.2a for a per-key explanation.
+#
+# Keys above `triton_config:` are passed verbatim to tensorrt_llm.llmapi.LLM(**kwargs).
+# Keys under `triton_config:` override Triton model settings that must not be set
+# in config.pbtxt.
+
+# ---- Model and execution backend ----
+model: /opt/tritonserver/workspace/models/qwen3.5-2b
+backend: "pytorch"          # the only TensorRT-LLM backend since 1.2; loads HF checkpoints directly
+trust_remote_code: true     # Qwen3.5 ships custom modeling code
+                            # NOTE: runtime logs that this is ignored on this path;
+                            # retained for parity with Part 1's trtllm-serve invocation
+
+# ---- Parallelism (single RTX 4090 — nothing to shard) ----
+tensor_parallel_size: 1
+pipeline_parallel_size: 1
+
+# ---- Sequence and batching limits ----
+# max_seq_len is REQUIRED. Omitting it makes TensorRT-LLM fall back to the
+# checkpoint's native context length, whose per-sequence KV cache does not fit
+# in 24 GB, producing:
+#   AssertionError: Impossible to fit in any sequence in kvCache
+# See DOCUMENTATION.md Step 6.
+max_seq_len: 4096           # max prompt + generation per sequence
+max_num_tokens: 8192        # token budget per forward-pass iteration (across the batch)
+max_batch_size: 32          # TRT-LLM scheduler batch limit (NOT Triton's — see below)
+
+# ---- KV cache ----
+kv_cache_config:
+  free_gpu_memory_fraction: 0.9   # share of post-weights free VRAM claimed by the paged cache.
+                                  # Yields ~14.85 GiB / 1,271,328 tokens on a 24 GB RTX 4090.
+                                  # Use 0.7-0.8 if anything else shares the GPU.
+
+# ---- Triton-level settings ----
+triton_config:
+  max_batch_size: 0         # MUST be 0. A non-zero value makes Triton coalesce requests into a
+                            # 2-D text_input, which _convert_request rejects outright. NVIDIA's
+                            # template attributes this to internal ticket JIRA-4496.
+                            # This costs nothing: batching happens one layer down, in TRT-LLM's
+                            # in-flight batcher (max_batch_size: 32 above). Measured at 5.44x —
+                            # 8 concurrent requests in 1.402s vs 7.629s sequential (§2.4 pt 6).
+  decoupled: True           # True = one-request-many-responses (decoupled transaction mode),
+                            #        required for token streaming via generate_stream.
+                            #        Verified working: ~300 SSE events over 1.37s (§2.5).
+                            #        This alone is NOT sufficient — model.py must pass
+                            #        streaming= to generate_async as a KEYWORD argument.
+                            #        Passing it positionally (as NVIDIA's template does)
+                            #        binds it to lora_request on TRT-LLM 1.3.0rc22 and
+                            #        streaming silently degrades to a single response.
